@@ -4,6 +4,7 @@ import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -98,6 +99,59 @@ public class GridCell {
             }
         }
         return false;
+    }
+
+    /**
+     * Tentative d'entrée NON-BLOQUANTE dans la case.
+     *
+     * Retourne immédiatement sans attendre si la case est verrouillée par une autre voiture.
+     * Cela permet à la voiture de changer de direction plutôt que de se bloquer,
+     * évitant ainsi les deadlocks par attente circulaire.
+     *
+     * - NORMAL/GARAGE : tryLock() avec timeout court (0 ms) → retourne false si occupé.
+     * - INTERSECTION   : tryAcquire() → retourne false si plus de permit disponible.
+     * - UNPROTECTED    : toujours accepté (accès immédiat, collision possible).
+     *
+     * @param carId identifiant de la voiture
+     * @return EnterResult.BLOCKED si la case est prise (changer de direction),
+     *         EnterResult.OK si entrée réussie sans collision,
+     *         EnterResult.COLLISION si entrée réussie mais collision détectée (UNPROTECTED)
+     */
+    public EnterResult tryEnter(int carId) throws InterruptedException {
+        switch (type) {
+            case NORMAL, GARAGE -> {
+                // tryLock(0) : tente d'acquérir le verrou sans attendre.
+                // Si la case est occupée, retourne immédiatement BLOCKED.
+                if (!lock.tryLock(0, TimeUnit.MILLISECONDS)) {
+                    return EnterResult.BLOCKED; // case occupée → changer de direction
+                }
+                occupants.add(carId);
+                return EnterResult.OK;
+            }
+            case INTERSECTION -> {
+                // tryAcquire() : non-bloquant, échoue si tous les permits sont utilisés.
+                if (!semaphore.tryAcquire()) {
+                    return EnterResult.BLOCKED;
+                }
+                occupants.add(carId);
+                return occupants.size() > 1 ? EnterResult.COLLISION : EnterResult.OK;
+            }
+            case UNPROTECTED -> {
+                // Toujours accessible – collision possible
+                occupants.add(carId);
+                boolean collision = occupants.size() > 1;
+                if (collision) localCollisionCount++;
+                return collision ? EnterResult.COLLISION : EnterResult.OK;
+            }
+        }
+        return EnterResult.OK;
+    }
+
+    /** Résultat d'une tentative d'entrée non-bloquante sur une case. */
+    public enum EnterResult {
+        OK,        // entrée réussie, pas de collision
+        COLLISION, // entrée réussie, mais collision (case non protégée)
+        BLOCKED    // case occupée, la voiture doit changer de direction
     }
 
     /**

@@ -1,8 +1,12 @@
 package com.traffic.model;
 
 import com.traffic.controller.SimulationController;
+import com.traffic.model.GridCell.EnterResult;
 
 import java.awt.Color;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -11,11 +15,20 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * Cycle de vie :
  *  1. Se déplace aléatoirement sur la grille case par case.
- *  2. Acquiert la case de destination via GridCell.enter() (mécanisme selon type).
+ *  2. Tente d'entrer dans la case de destination via tryEnter() (non-bloquant).
+ *     → Si la case est BLOQUÉE, essaie les autres directions disponibles (mélangées aléatoirement).
+ *     → Si toutes les directions sont bloquées, attend un court délai et réessaie.
+ *     → Ce mécanisme évite les deadlocks par attente circulaire.
  *  3. Libère la case courante via GridCell.leave().
  *  4. Si la case est UNPROTECTED et qu'il y a collision → reçoit des dégâts.
  *  5. Si HP ≤ 0 → le thread se termine (voiture détruite).
  *  6. Si passage par le garage → notifie le contrôleur.
+ *
+ * Anti-deadlock :
+ *  - tryEnter() ne bloque jamais sur un mutex/sémaphore occupé.
+ *  - La voiture explore toutes les directions libres avant d'attendre.
+ *  - Attente courte et aléatoire (jitter) si tout est bloqué, pour casser
+ *    les situations de livelock symétrique (deux voitures qui s'imitent).
  *
  * Synchronisation :
  *  - AtomicInteger pour hp (thread-safe sans verrou).
@@ -26,6 +39,9 @@ public class Car implements Runnable {
 
     // Compteur statique atomique pour générer des IDs uniques sans synchronisation explicite
     private static final AtomicInteger ID_COUNTER = new AtomicInteger(0);
+
+    // Nombre max de tentatives de déplacement avant d'attendre (anti-livelock)
+    private static final int MAX_MOVE_ATTEMPTS = 8;
 
     private final int id;
     private final SimulationGrid grid;
@@ -68,9 +84,11 @@ public class Car implements Runnable {
     @Override
     public void run() {
         try {
-            // Occuper la case de départ
+            // Occuper la case de départ (tryEnter en boucle jusqu'au succès)
             GridCell startCell = grid.getCell(row, col);
-            startCell.enter(id);
+            while (startCell.tryEnter(id) == EnterResult.BLOCKED) {
+                Thread.sleep(20 + random.nextInt(30));
+            }
             currentCell = startCell;
             checkGarage(startCell);
 
@@ -87,43 +105,26 @@ public class Car implements Runnable {
                 }
 
                 // Délai selon la vitesse de simulation (contrôle du rythme des threads)
-                int delay = controller.getCarDelayMs();
-                Thread.sleep(delay);
+                Thread.sleep(controller.getCarDelayMs());
 
-                // Calcul de la prochaine case (mouvement aléatoire parmi les 4 directions)
-                int[] next = chooseNextCell();
-                int nextRow = next[0];
-                int nextCol = next[1];
+                // --- Tentative de déplacement avec changement de direction si bloqué ---
+                GridCell nextCell = findAndEnterNextCell();
 
-                GridCell nextCell = grid.getCell(nextRow, nextCol);
-
-                // --- Entrée dans la prochaine case ---
-                // enter() applique le mécanisme de synchronisation adapté au type de case
-                boolean collision = nextCell.enter(id);
-
-                if (collision) {
-                    // Collision détectée sur une case non protégée (ou intersection chargée)
-                    // decrementAndGet() est atomique : pas de race condition sur hp
-                    int remaining = hp.decrementAndGet();
-                    controller.onCollision(this, nextCell);
-
-                    if (remaining <= 0) {
-                        // La voiture est détruite : libérer les deux cases et terminer
-                        nextCell.leave(id);
-                        GridCell prev = currentCell;
-                        if (prev != null) prev.leave(id);
-                        currentCell = null;
-                        destroyed = true;
-                        controller.onCarDestroyed(this);
-                        return;
-                    }
+                if (nextCell == null) {
+                    // Toutes les directions sont bloquées (situation rare mais possible).
+                    // Attente avec jitter aléatoire pour éviter le livelock symétrique :
+                    // si deux voitures face à face réessaient exactement au même rythme,
+                    // elles resteraient bloquées indéfiniment sans ce délai aléatoire.
+                    Thread.sleep(30 + random.nextInt(80));
+                    continue;
                 }
 
                 // --- Libération de l'ancienne case ---
                 GridCell oldCell = currentCell;
                 currentCell = nextCell;
-                row = nextRow;
-                col = nextCol;
+                // Mise à jour volatile de la position (visible immédiatement par l'EDT)
+                row = nextCell.getRow();
+                col = nextCell.getCol();
 
                 if (oldCell != null) {
                     oldCell.leave(id); // restitue le verrou/sémaphore/rien selon le type
@@ -146,12 +147,65 @@ public class Car implements Runnable {
     }
 
     /**
-     * Choisit aléatoirement la prochaine case parmi les 4 voisines valides.
-     * Les bords de la grille agissent comme des murs (la voiture rebondit).
+     * Cherche une case accessible et y entre via tryEnter() (non-bloquant).
+     *
+     * Stratégie anti-deadlock :
+     *  1. Récupère toutes les cases voisines valides.
+     *  2. Les mélange aléatoirement (évite que toutes les voitures préfèrent la même direction).
+     *  3. Tente tryEnter() sur chacune dans l'ordre mélangé.
+     *  4. À la première case accessible, entre dedans et retourne la référence.
+     *  5. Si toutes sont bloquées, retourne null → la voiture attend et réessaiera.
+     *
+     * @return la GridCell dans laquelle la voiture est entrée, ou null si tout est bloqué
      */
-    private int[] chooseNextCell() {
+    private GridCell findAndEnterNextCell() throws InterruptedException {
+        List<int[]> neighbors = getValidNeighbors();
+
+        // Mélange aléatoire : chaque voiture explore les directions dans un ordre différent,
+        // ce qui brise les symétries qui causent les livelocks.
+        Collections.shuffle(neighbors, random);
+
+        for (int[] pos : neighbors) {
+            GridCell candidate = grid.getCell(pos[0], pos[1]);
+            EnterResult result = candidate.tryEnter(id);
+
+            if (result == EnterResult.BLOCKED) {
+                continue; // case occupée → essayer la direction suivante
+            }
+
+            // Entrée réussie (OK ou COLLISION)
+            if (result == EnterResult.COLLISION) {
+                int remaining = hp.decrementAndGet();
+                controller.onCollision(this, candidate);
+
+                if (remaining <= 0) {
+                    // Voiture détruite : libérer la nouvelle case, laisser l'ancienne
+                    // se libérer dans le finally du run()
+                    candidate.leave(id);
+                    GridCell prev = currentCell;
+                    if (prev != null) {
+                        prev.leave(id);
+                        currentCell = null;
+                    }
+                    destroyed = true;
+                    controller.onCarDestroyed(this);
+                    return null; // signal de destruction
+                }
+            }
+
+            return candidate; // mouvement réussi
+        }
+
+        return null; // toutes les directions sont bloquées
+    }
+
+
+    /**
+     * Retourne la liste des cases voisines valides (dans les limites de la grille).
+     */
+    private List<int[]> getValidNeighbors() {
         int[][] directions = {{-1,0},{1,0},{0,-1},{0,1}};
-        java.util.List<int[]> valid = new java.util.ArrayList<>();
+        List<int[]> valid = new ArrayList<>();
         for (int[] d : directions) {
             int nr = row + d[0];
             int nc = col + d[1];
@@ -159,7 +213,7 @@ public class Car implements Runnable {
                 valid.add(new int[]{nr, nc});
             }
         }
-        return valid.get(random.nextInt(valid.size()));
+        return valid;
     }
 
     /**
@@ -173,12 +227,12 @@ public class Car implements Runnable {
     }
 
     // --- Getters ---
-    public int getId() { return id; }
-    public int getRow() { return row; }
-    public int getCol() { return col; }
-    public int getHp() { return hp.get(); }
-    public int getMaxHp() { return maxHp; }
-    public boolean isDestroyed() { return destroyed; }
+    public int getId()              { return id; }
+    public int getRow()             { return row; }
+    public int getCol()             { return col; }
+    public int getHp()              { return hp.get(); }
+    public int getMaxHp()           { return maxHp; }
+    public boolean isDestroyed()    { return destroyed; }
     public boolean hasVisitedGarage() { return visitedGarage; }
-    public Color getColor() { return color; }
+    public Color getColor()         { return color; }
 }

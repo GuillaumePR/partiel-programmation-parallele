@@ -31,8 +31,8 @@ public class SimulationController {
 
     // --- Grille ---
     private SimulationGrid grid;
-    private static final int GRID_ROWS = 20;
-    private static final int GRID_COLS = 20;
+    private static final int GRID_ROWS = 10;
+    private static final int GRID_COLS = 10;
 
     // --- Threads des voitures ---
     // ExecutorService avec pool illimité : chaque voiture est un thread dédié
